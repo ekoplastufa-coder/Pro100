@@ -16,6 +16,7 @@ from pypdf import PdfReader, PdfWriter
 import pngutil
 from app import Config, build_server
 from exporter import Exporter, ExportError
+from transfer import TransferStore, TransferError
 from wb_client import WBClient, WBError
 
 AUTH = "export-token-0123456789"
@@ -342,6 +343,91 @@ class ServerTests(Base):
         c.putheader("Transfer-Encoding", "chunked")
         c.endheaders()
         self.assertEqual(c.getresponse().status, 411)
+
+
+class TransferTests(Base):
+    def setUp_export(self, qr=True):
+        bc = (200, json.dumps({"barcode": "x", "file": base64.b64encode(png(580, 400)).decode()}).encode()) if qr else (409, b"{}")
+        t = FakeTransport([1, 2], barcode=bc)
+        t.pngs = {1: png(580, 400), 2: png(580, 400, (9, 9, 9))}
+        self.start(t)
+        s, m = self.export(make_pdf=True)
+        return m
+
+    def mk(self, eid, which="derived_pdf", **kw):
+        return self.req("POST", f"/api/exports/{eid}/transfer", {"file": which, **kw})
+
+    def test_creating_a_transfer_requires_export_auth(self):
+        m = self.setUp_export()
+        self.assertEqual(self.mk(m["export_id"])[0], 201)
+        self.assertEqual(self.req("POST", f"/api/exports/{m['export_id']}/transfer", {"file": "zip"}, auth=None)[0], 401)
+
+    def test_one_use_secret_in_header_exact_bytes_then_gone(self):
+        m = self.setUp_export()
+        name = "derived/DERIVED_from_api_png_58x40_stickers.pdf"
+        s, d = self.mk(m["export_id"])
+        t = json.loads(d)
+        self.assertEqual((s, t["single_use"]), (201, True))
+        self.assertNotIn(t["secret"], t["path"])
+        self.assertEqual(t["sha256"], m["files"][name]["sha256"])
+        # the export token is NOT what redeems it; a wrong or missing secret is refused
+        self.assertEqual(self.req("GET", t["path"], auth=AUTH)[0], 401)
+        self.assertEqual(self.req("GET", t["path"], auth=None)[0], 401)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("GET", t["path"], headers={"Authorization": "Bearer " + t["secret"]})
+        r = c.getresponse()
+        data = r.read()
+        self.assertEqual(r.status, 200)
+        self.assertEqual(r.getheader("X-Content-SHA256"), t["sha256"])
+        self.assertEqual(hashlib.sha256(data).hexdigest(), t["sha256"])
+        self.assertEqual(len(PdfReader(io.BytesIO(data)).pages), 2)
+        self.assertEqual(self.req("GET", t["path"], auth=t["secret"])[0], 404)   # consumed
+
+    def test_wrong_secret_three_times_burns_transfer(self):
+        m = self.setUp_export()
+        t = json.loads(self.mk(m["export_id"])[1])
+        for _ in range(3):
+            self.assertEqual(self.req("GET", t["path"], auth="nope")[0], 401)
+        self.assertEqual(self.req("GET", t["path"], auth=t["secret"])[0], 404)
+
+    def test_zip_qr_pdf_and_missing_file(self):
+        m = self.setUp_export()
+        t = json.loads(self.mk(m["export_id"], "zip")[1])
+        s, z = self.req("GET", t["path"], auth=t["secret"])
+        self.assertEqual(s, 200)
+        self.assertIn("derived/DERIVED_supply_qr_58x40.pdf", zipfile.ZipFile(io.BytesIO(z)).namelist())
+        t = json.loads(self.mk(m["export_id"], "supply_qr_pdf")[1])
+        s, q = self.req("GET", t["path"], auth=t["secret"])
+        self.assertEqual(len(PdfReader(io.BytesIO(q)).pages), 1)
+        self.assertEqual(self.mk(m["export_id"], "product_pdf")[0], 404)          # nothing uploaded
+        self.assertEqual(self.mk(m["export_id"], "../../etc/passwd")[0], 404)
+        self.assertEqual(self.req("POST", f"/api/exports/{m['export_id']}/transfer", b"junk")[0], 400)
+
+    def test_no_qr_pdf_without_qr(self):
+        m = self.setUp_export(qr=False)
+        self.assertEqual(self.mk(m["export_id"], "supply_qr_pdf")[0], 404)
+
+    def test_transfer_expiry_and_limits(self):
+        now = [1000.0]
+        st = TransferStore(clock=lambda: now[0])
+        t = st.create(lambda: b"abc", "a.pdf", "application/pdf", hashlib.sha256(b"abc").hexdigest(), 3, ttl=60)
+        now[0] += 61
+        with self.assertRaises(TransferError) as e:
+            st.redeem(t["transfer_id"], t["secret"])
+        self.assertEqual(e.exception.http, 404)
+        self.assertEqual(st.create(lambda: b"", "a", "x", "0", 0, ttl=99999)["expires_in_seconds"], 900)
+        for _ in range(19):
+            st.create(lambda: b"", "a", "x", "0", 0)
+        with self.assertRaises(TransferError):
+            st.create(lambda: b"", "a", "x", "0", 0)
+
+    def test_file_tampered_after_export_is_not_served(self):
+        m = self.setUp_export()
+        t = json.loads(self.mk(m["export_id"])[1])
+        p = os.path.join(self.tmp.name, "exports", m["export_id"], "derived", "DERIVED_from_api_png_58x40_stickers.pdf")
+        with open(p, "ab") as f:
+            f.write(b"x")
+        self.assertEqual(self.req("GET", t["path"], auth=t["secret"])[0], 500)
 
 
 class ExporterUnit(unittest.TestCase):

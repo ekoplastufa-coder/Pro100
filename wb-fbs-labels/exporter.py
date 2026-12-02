@@ -21,6 +21,7 @@ MAX_ORDERS = int(os.environ.get("MAX_ORDERS_PER_EXPORT", "1000"))
 MAX_PDF_PAGES = 2000
 PDF_TOL_MM = 0.6
 DERIVED_PDF_NAME = "derived/DERIVED_from_api_png_58x40_stickers.pdf"
+QR_PDF_NAME = "derived/DERIVED_supply_qr_58x40.pdf"
 PRODUCT_PDF_NAME = "product_labels/UPLOADED_UNVERIFIED_product_labels.pdf"
 NO_NATIVE = "missing_native_product_labels"
 
@@ -207,6 +208,13 @@ class Exporter:
                 except pngutil.PngError as e:
                     derived = {"status": "skipped", "reason": str(e)}
 
+        if make_pdf and "supply_qr.png" in files:
+            try:
+                files[QR_PDF_NAME] = pngutil.build_pdf_58x40([files["supply_qr.png"]])
+                derived["supply_qr_pdf"] = {"status": "ok", "pages": 1, "is_original_wb_file": False}
+            except pngutil.PngError as e:
+                derived["supply_qr_pdf"] = {"status": "skipped", "reason": str(e)}
+
         m = {
             "export_id": export_id, "supply_id": supply_id,
             "created_at": self._now().isoformat(timespec="seconds"),
@@ -255,6 +263,39 @@ class Exporter:
             self._finish(m)
             _atomic_write(os.path.join(d, "manifest.json"), json.dumps(m, indent=2).encode())
             return m
+
+    # ---- single-file access (for transfers) -----------------------------------
+    TRANSFER_FILES = {"derived_pdf": DERIVED_PDF_NAME, "supply_qr_pdf": QR_PDF_NAME,
+                      "supply_qr_png": "supply_qr.png", "product_pdf": PRODUCT_PDF_NAME}
+
+    def describe_for_transfer(self, export_id, which):
+        """Returns (filename, content_type, sha256, size, loader) for a transferable artifact."""
+        m = self.manifest(export_id)
+        d = self._dir(export_id)
+        if which == "zip":
+            buf, size = self.build_zip(export_id)
+            data = buf.read()
+            buf.close()
+            return (f"{export_id}.zip", "application/zip", sha256(data), len(data),
+                    lambda: self._zip_bytes(export_id))
+        rel = self.TRANSFER_FILES.get(which)
+        if rel is None or rel not in m["files"]:
+            raise ExportError("file_not_available", 404)
+        path = os.path.realpath(os.path.join(d, rel))
+        if not path.startswith(d + os.sep):
+            raise ExportError("file_not_available", 404)
+
+        def load():
+            with open(path, "rb") as f:
+                return f.read()
+        ctype = "application/pdf" if rel.endswith(".pdf") else "image/png"
+        return os.path.basename(rel), ctype, m["files"][rel]["sha256"], m["files"][rel]["bytes"], load
+
+    def _zip_bytes(self, export_id):
+        buf, _ = self.build_zip(export_id)
+        data = buf.read()
+        buf.close()
+        return data
 
     # ---- ZIP ---------------------------------------------------------------
     def build_zip(self, export_id):

@@ -8,6 +8,7 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from exporter import ExportError, Exporter
+from transfer import TransferError, TransferStore
 from ui import INDEX_HTML
 from wb_client import WBClient, WBError
 
@@ -16,6 +17,8 @@ MIN_AUTH_LEN = 16
 ID = r"([A-Za-z0-9_-]{1,64}-\d{8}T\d{6}Z-[0-9a-f]{8})"
 R_ONE = re.compile(rf"^/api/exports/{ID}$")
 R_PROD = re.compile(rf"^/api/exports/{ID}/product-labels$")
+R_XFER_NEW = re.compile(rf"^/api/exports/{ID}/transfer$")
+R_XFER_GET = re.compile(r"^/api/transfer/([A-Za-z0-9_-]{8,32})$")
 R_ZIP = re.compile(rf"^/api/exports/{ID}/download\.zip$")
 
 
@@ -29,7 +32,8 @@ class Config:
         self.port = int(env.get("PORT", "8080"))
 
 
-def make_handler(cfg: Config, exporter: Exporter):
+def make_handler(cfg: Config, exporter: Exporter, transfers: TransferStore = None):
+    transfers = transfers or TransferStore()
     token_digest = hashlib.sha256(cfg.export_token.encode()).digest()
 
     class Handler(BaseHTTPRequestHandler):
@@ -90,6 +94,8 @@ def make_handler(cfg: Config, exporter: Exporter):
                 self._err(e.code, e.http, e.detail)
             except WBError as e:
                 self._err(e.code, 502)
+            except TransferError as e:
+                self._err(e.code, e.http)
             except Exception:
                 log.exception("unhandled error")  # no payloads logged
                 self._err("internal_error", 500)
@@ -105,9 +111,18 @@ def make_handler(cfg: Config, exporter: Exporter):
                 return self._send(200, INDEX_HTML.encode(), "text/html; charset=utf-8",
                                   {"Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; "
                                    "style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:"})
+            m = R_XFER_GET.match(path)
+            if m:  # authenticated by the one-use transfer secret, not by EXPORT_AUTH_TOKEN
+                h = self.headers.get("Authorization", "")
+                return self._guard(lambda: self._redeem(m.group(1), h[7:] if h.startswith("Bearer ") else ""))
             if not self._authorized():
                 return
             self._guard(lambda: self._get_protected(path))
+
+        def _redeem(self, tid, secret):
+            item, data = transfers.redeem(tid, secret)
+            self._send(200, data, item["ctype"], {
+                "Content-Disposition": f'attachment; filename="{item["name"]}"', "X-Content-SHA256": item["sha"]})
 
         def _get_protected(self, path):
             if path == "/api/exports":
@@ -150,6 +165,21 @@ def make_handler(cfg: Config, exporter: Exporter):
                     return self._err("wb_token_not_configured", 503)
                 return self._guard(lambda: self._json(
                     201, exporter.run_export(req.get("supply_id"), req.get("make_pdf") is True)))
+            m = R_XFER_NEW.match(path)
+            if m:
+                body = self._body(4096)
+                if body is None:
+                    return
+                try:
+                    req = json.loads(body or b"{}")
+                    which, ttl = req["file"], int(req.get("ttl_seconds", 300))
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    return self._err("invalid_request", 400)
+
+                def make():
+                    name, ctype, sha, size, loader = exporter.describe_for_transfer(m.group(1), which)
+                    self._json(201, transfers.create(loader, name, ctype, sha, size, ttl))
+                return self._guard(make)
             m = R_PROD.match(path)
             if m:
                 body = self._body(cfg.max_upload)

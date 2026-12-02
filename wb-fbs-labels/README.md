@@ -14,6 +14,14 @@ Isolated service for exporting Wildberries FBS (seller-fulfilled) supply/order l
 3. `GET /api/exports/<id>/download.zip` returns stickers, supply QR (if any), manifest and `SHA256SUMS.txt`.
 4. Optional `make_pdf: true` adds `derived/DERIVED_from_api_png_58x40_stickers.pdf`: one 58x40 mm page per WB PNG, PNG data embedded untouched. It is derived, not an original WB file. It is refused (not stretched) if a PNG is not 58:40 (0.5 percent tolerance).
 
+## Private one-use transfer
+
+`POST /api/exports/<id>/transfer {"file": "derived_pdf"|"supply_qr_pdf"|"supply_qr_png"|"product_pdf"|"zip", "ttl_seconds": 300}`
+(protected by `EXPORT_AUTH_TOKEN`) returns a transfer id, a one-use random secret, sha256 and size.
+The recipient fetches `GET /api/transfer/<id>` with `Authorization: Bearer <secret>` (never in the URL), once, within the TTL
+(default 300 s, max 900 s). Three wrong secrets burn it. The stored file is re-hashed before it is served. State is in memory only.
+`make_pdf: true` also writes `derived/DERIVED_supply_qr_58x40.pdf` when the supply QR exists.
+
 ## Product-barcode labels (limitation)
 
 No documented public WB API call for native per-product barcode labels is used. Status is
