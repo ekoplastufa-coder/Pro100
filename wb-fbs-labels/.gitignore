@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+downloads/
+exports/
+labels/
+*.pdf
+*.png
+*.zip
+__pycache__/
+*.pyc
+.venv/
