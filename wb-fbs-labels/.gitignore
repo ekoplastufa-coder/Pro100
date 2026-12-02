@@ -13,3 +13,4 @@ labels/
 __pycache__/
 *.pyc
 .venv/
+data/
