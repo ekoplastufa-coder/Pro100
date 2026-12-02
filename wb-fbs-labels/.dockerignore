@@ -1,0 +1,8 @@
+.env*
+data/
+downloads/
+exports/
+labels/
+test_app.py
+__pycache__
+.git
