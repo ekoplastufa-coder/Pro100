@@ -56,3 +56,24 @@ WB calls use a fixed host and a fixed allow-list of three read-only operations. 
 
 Separate service, rootDirectory `/wb-fbs-labels`, built from `Dockerfile`, healthcheck `/health`, volume at `/data`.
 Independent of the website (`index.html`) and Ozon services.
+
+## Staged fulfillment (write-gated, off by default)
+
+Official endpoints only (docs: dev.wildberries.kg/docs/openapi/orders-fbs): `GET /api/v3/orders/new`, `GET /api/v3/warehouses`,
+`GET /api/v3/supplies`, `POST /api/v3/supplies`, `PATCH /api/marketplace/v3/supplies/{id}/orders`, `PATCH /api/v3/supplies/{id}/deliver`.
+No stock, price, cancel or delete calls exist in the client allow-list (`wb_client.WRITE_OPS`).
+
+| Route (all need `EXPORT_AUTH_TOKEN`) | Effect |
+|---|---|
+| `POST /api/fulfillment/preview {warehouse_id?, order_ids?}` | read-only: warehouses with new-order counts, groups, or a plan with blockers and `confirm_phrase` |
+| `POST /api/fulfillment/execute {plan_id, confirm}` | needs `WB_WRITE_ENABLED=true`; creates/reuses supply `wbfbs-<plan_id>`, adds orders in chunks of 100, re-reads membership; never dispatches |
+| `POST /api/fulfillment/dispatch {supply_id, confirm, expected_order_count}` | irreversible; only our own supplies whose membership equals the plan |
+| `GET /api/fulfillment/plans/{id}` | plan and last result |
+
+Idempotency: the supply name is the key; it is looked up before create. A write with unknown outcome (timeout, 5xx) is never retried;
+state is re-read from WB and reported (`partial`, `unknown_create_outcome`, `unknown_outcome`). Preview drops address/comment (PII).
+Set `WB_WRITE_ENABLED=true` only after review. Token write permission is unproven: the token carries marketplace scope with the read-only bit unset, but no write call has been made.
+
+Native product labels: the official Orders FBS spec has no product-barcode label endpoint (`fbsLabelIdentifiers` are Chestny Znak marking codes). Use the operator PDF import.
+
+Read-only check on 2026-12-02: warehouse 1175026 is named "Мой склад" by the API (not "Ufa2"); 2 new orders (cargoType 1, crossBorderType 0), 8 supplies, 0 open, 0 created by this service.

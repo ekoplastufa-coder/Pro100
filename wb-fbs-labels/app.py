@@ -8,6 +8,7 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from exporter import ExportError, Exporter
+from fulfillment import Fulfillment
 from transfer import TransferError, TransferStore
 from ui import INDEX_HTML
 from wb_client import WBClient, WBError
@@ -19,6 +20,7 @@ R_ONE = re.compile(rf"^/api/exports/{ID}$")
 R_PROD = re.compile(rf"^/api/exports/{ID}/product-labels$")
 R_XFER_NEW = re.compile(rf"^/api/exports/{ID}/transfer$")
 R_XFER_GET = re.compile(r"^/api/transfer/([A-Za-z0-9_-]{8,32})$")
+R_PLAN = re.compile(r"^/api/fulfillment/plans/([0-9a-f]{16})$")
 R_ZIP = re.compile(rf"^/api/exports/{ID}/download\.zip$")
 
 
@@ -30,9 +32,10 @@ class Config:
         self.data_dir = env.get("DATA_DIR", "/data")
         self.max_upload = int(env.get("MAX_UPLOAD_BYTES", str(20 * 1024 * 1024)))
         self.port = int(env.get("PORT", "8080"))
+        self.write_enabled = env.get("WB_WRITE_ENABLED", "").lower() == "true"
 
 
-def make_handler(cfg: Config, exporter: Exporter, transfers: TransferStore = None):
+def make_handler(cfg: Config, exporter: Exporter, transfers: TransferStore = None, fulfil: Fulfillment = None):
     transfers = transfers or TransferStore()
     token_digest = hashlib.sha256(cfg.export_token.encode()).digest()
 
@@ -105,7 +108,7 @@ def make_handler(cfg: Config, exporter: Exporter, transfers: TransferStore = Non
             path = self.path.split("?", 1)[0]
             if path == "/health":
                 return self._json(200, {"status": "ok", "service": "wb-fbs-labels",
-                                        "wb_token_configured": bool(cfg.wb_token),
+                                        "wb_token_configured": bool(cfg.wb_token), "wb_writes_enabled": cfg.write_enabled,
                                         "auth_configured": len(cfg.export_token) >= MIN_AUTH_LEN})
             if path == "/":
                 return self._send(200, INDEX_HTML.encode(), "text/html; charset=utf-8",
@@ -127,6 +130,9 @@ def make_handler(cfg: Config, exporter: Exporter, transfers: TransferStore = Non
         def _get_protected(self, path):
             if path == "/api/exports":
                 return self._json(200, {"exports": exporter.list_exports()})
+            m = R_PLAN.match(path)
+            if m and fulfil:
+                return self._json(200, fulfil.get(m.group(1)))
             m = R_ONE.match(path)
             if m:
                 return self._json(200, exporter.manifest(m.group(1)))
@@ -165,6 +171,22 @@ def make_handler(cfg: Config, exporter: Exporter, transfers: TransferStore = Non
                     return self._err("wb_token_not_configured", 503)
                 return self._guard(lambda: self._json(
                     201, exporter.run_export(req.get("supply_id"), req.get("make_pdf") is True)))
+            if path in ("/api/fulfillment/preview", "/api/fulfillment/execute", "/api/fulfillment/dispatch") and fulfil:
+                body = self._body(8192)
+                if body is None:
+                    return
+                try:
+                    req = json.loads(body or b"{}")
+                    assert isinstance(req, dict)
+                except (ValueError, AssertionError):
+                    return self._err("invalid_json", 400)
+                if not cfg.wb_token:
+                    return self._err("wb_token_not_configured", 503)
+                op = {"/api/fulfillment/preview": lambda: fulfil.preview(req.get("warehouse_id"), req.get("order_ids")),
+                      "/api/fulfillment/execute": lambda: fulfil.execute(req.get("plan_id"), req.get("confirm")),
+                      "/api/fulfillment/dispatch": lambda: fulfil.dispatch(req.get("supply_id"), req.get("confirm"),
+                                                                           req.get("expected_order_count"))}[path]
+                return self._guard(lambda: self._json(200, op()))
             m = R_XFER_NEW.match(path)
             if m:
                 body = self._body(4096)
@@ -197,9 +219,10 @@ def make_handler(cfg: Config, exporter: Exporter, transfers: TransferStore = Non
 
 
 def build_server(cfg: Config, wb_client=None, host="0.0.0.0"):
-    wb = wb_client or WBClient(cfg.wb_token)
+    wb = wb_client or WBClient(cfg.wb_token, allow_writes=cfg.write_enabled)
     exporter = Exporter(cfg.data_dir, wb, max_upload=cfg.max_upload)
-    return ThreadingHTTPServer((host, cfg.port), make_handler(cfg, exporter))
+    fulfil = Fulfillment(wb, cfg.data_dir, write_enabled=cfg.write_enabled)
+    return ThreadingHTTPServer((host, cfg.port), make_handler(cfg, exporter, fulfil=fulfil))
 
 
 def main():
